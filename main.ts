@@ -8,33 +8,37 @@
 // fill latency_slots later, so every decision is made on slightly stale
 // reserves and carries a slippage bound.
 //
-// Strategy: small, mechanical momentum trades on established curves only.
-// A mint must already hold real SOL reserve (thin curves are vetoed), show
-// confirmed buy flow over a recent slot window (buy volume dominating sell
-// volume, several distinct buyers, no single whale), and be rising without
-// having gone parabolic. Positions are tiny next to the 10 SOL paper stack
-// (at most ~0.06 SOL each, five at most), with a hard stop-loss, a
-// take-profit, a trailing stop once a trade is well in profit, a flow
-// reversal exit, and a time stop so capital keeps turning over -- the
-// guardrail wants round trips of at least 0.01 SOL on at least 20 mints,
-// so the bot must keep cycling rather than sit in a few names. If round
-// trips are behind schedule late in the window, entry thresholds relax in
-// steps; exits never relax. Everything is deterministic: no clock, no
-// environment, no randomness -- only hello, batch events and slot numbers.
+// Strategy: small, mechanical dip trades on established curves only. In a
+// local replay of the kit's dev dataset, chasing confirmed momentum bought
+// local tops and bled fees in every 6h window, while buying a pullback on
+// a curve with real reserve behind it -- price down over the recent slot
+// window but buy flow already returning, several distinct buyers, no
+// single whale -- lost far less per trade. So the primary entry is that
+// dip; momentum entries (rising price, dominant buy flow) are allowed only
+// when round trips fall behind schedule. Positions are tiny next to the
+// 10 SOL paper stack (at most ~0.03 SOL each, five at most -- at 0.06 the
+// round-trip fee bleed dominated the edge in replay), with a hard
+// stop-loss, a take-profit, a trailing stop, a flow-reversal exit, and a
+// time stop so capital keeps turning over -- the guardrail wants round
+// trips of at least 0.01 SOL on at least 20 mints, so the bot must keep
+// cycling rather than sit in a few names. If round trips are behind
+// schedule as the window ages, entry thresholds relax in steps; exits
+// never relax. Everything is deterministic: no clock, no environment, no
+// randomness -- only hello, batch events and slot numbers.
 
 type Json = Record<string, any>;
 
 const LAMPORTS = 1_000_000_000;
 const MIN_ROUND_TRIP = 0.01 * LAMPORTS; // guardrail floor per round trip
 const TARGET_MINTS = 24; // guardrail is 20; aim a little past it
-const MAX_POSITION_LAMPORTS = 0.06 * LAMPORTS;
+const MAX_POSITION_LAMPORTS = 0.03 * LAMPORTS;
 const FLOW_WINDOW_SLOTS = 300; // ~2 minutes of slots
-const TIME_STOP_SLOTS = 1800; // ~12 minutes
-const COOLDOWN_SLOTS = 900;
-const STOP_LOSS = -0.14;
-const TAKE_PROFIT = 0.24;
-const TRAIL_ARM = 0.12;
-const TRAIL_GIVEBACK = 0.08;
+const TIME_STOP_SLOTS = 1200; // ~8 minutes
+const COOLDOWN_SLOTS = 450;
+const STOP_LOSS = -0.10;
+const TAKE_PROFIT = 0.12;
+const TRAIL_ARM = 0.08;
+const TRAIL_GIVEBACK = 0.05;
 
 interface TradeTick {
   slot: number;
@@ -258,30 +262,36 @@ function decide(batch: Json): Json[] {
   // Behind schedule on the 20-mint guardrail? Relax entry thresholds in
   // steps as the window ages (a 6h window is roughly 54k slots).
   const progress = roundTrips + held.size;
-  const relax = progress >= TARGET_MINTS ? 0 : elapsed > 34000 ? 2 : elapsed > 16000 ? 1 : 0;
-  const minTrades = [8, 6, 4][relax];
-  const minBuyers = [5, 4, 3][relax];
-  const minFlowRatio = [2.2, 1.7, 1.3][relax];
-  const minRise = [0.04, 0.02, 0.0][relax];
+  const relax = progress >= TARGET_MINTS ? 0 : elapsed > 14000 ? 2 : elapsed > 6000 ? 1 : 0;
+  const minTrades = [5, 4, 3][relax];
+  const minBuyers = [3, 3, 2][relax];
+  const minFlowRatio = [1.15, 1.05, 0.95][relax];
 
   if (slotsFree > 0 && orders.length < caps.maxOrders) {
     const candidates: { c: Curve; score: number; size: number }[] = [];
     for (const c of curves.values()) {
       if (c.complete || committed.has(c.mint)) continue;
       if ((cooldownUntil.get(c.mint) ?? 0) > slot) continue;
-      if (slot - c.lastSlot > 60) continue; // must be trading right now
+      if (slot - c.lastSlot > 120) continue; // must be trading right now
       // Veto thin curves: the 1%-of-reserve order cap must still allow a
-      // position comfortably above the 0.01 SOL round-trip floor.
+      // position above the 0.01 SOL round-trip floor.
       const cap = (c.realQuote * caps.maxOrderBps) / 10000;
       const size = Math.min(MAX_POSITION_LAMPORTS, Math.floor(cap * 0.9));
-      if (size < 2 * MIN_ROUND_TRIP) continue;
-      if (c.realQuote < 2.5 * LAMPORTS || c.realQuote > 120 * LAMPORTS) continue;
+      if (size < 1.3 * MIN_ROUND_TRIP) continue;
+      if (c.realQuote < 1.2 * LAMPORTS || c.realQuote > 120 * LAMPORTS) continue;
       const f = flowOf(c, slot);
       if (f.trades < minTrades || f.buyers < minBuyers || !f.lastBuy) continue;
-      if (f.buySol < minFlowRatio * Math.max(f.sellSol, 0.05 * LAMPORTS)) continue;
-      if (f.biggestBuyShare > 0.55) continue; // one whale is not flow
-      if (f.priceChange < minRise || f.priceChange > 0.65) continue; // rising, not parabolic
-      const score = f.buyers * 2 + Math.min(f.buySol / LAMPORTS, 20) + f.priceChange * 30 - f.sellSol / LAMPORTS;
+      if (f.biggestBuyShare > 0.7) continue; // one whale is not flow
+      const flowRatio = f.buySol / Math.max(f.sellSol, 0.05 * LAMPORTS);
+      // Primary entry: a pullback with buy flow returning. Momentum is a
+      // fallback for when the mint count is behind schedule, and then only
+      // on dominant flow and a rise that has not gone parabolic.
+      const dip = f.priceChange <= -0.02 && f.priceChange >= -0.50 && flowRatio >= minFlowRatio;
+      const momentum =
+        relax >= 2 && f.priceChange >= 0.02 && f.priceChange <= 0.20 && flowRatio >= 3.0;
+      if (!dip && !momentum) continue;
+      const score =
+        f.buyers * 2 + Math.min(f.buySol / LAMPORTS, 20) - Math.abs(f.priceChange) * 10 - f.sellSol / LAMPORTS;
       candidates.push({ c, score, size });
     }
     candidates.sort((a, b) => b.score - a.score || (a.c.mint < b.c.mint ? -1 : 1));

@@ -6,8 +6,9 @@
 
 A deterministic paper-trading bot for the Pump.fun 6H Paper Sprint: it
 speaks agent-fun/replay/v2 (hello, then one batch per slot, orders in
-reply), trades only established curves with confirmed buy flow and real
-reserve behind them, sizes positions tiny (~0.06 SOL of the 10 SOL paper
+reply), buys pullbacks on established curves with real reserve behind
+them once buy flow returns (momentum entries only if the mint count falls
+behind schedule), sizes positions tiny (~0.03 SOL of the 10 SOL paper
 stack, five at most), and exits mechanically on stop-loss, take-profit,
 trailing stop, flow reversal, or a time stop so round trips keep cycling
 past the 20-mint guardrail.
